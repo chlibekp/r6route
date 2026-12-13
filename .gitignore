@@ -1,0 +1,6 @@
+/server/target/
+/dist/
+/client/internal/divert/assets/*.dll
+/client/internal/divert/assets/*.sys
+*.exe
+r6route.json

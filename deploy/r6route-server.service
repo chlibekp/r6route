@@ -1,0 +1,29 @@
+[Unit]
+Description=r6route low-latency game relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/r6route/server.env
+ExecStart=/usr/local/bin/r6route-server $R6ROUTE_ARGS
+Restart=always
+RestartSec=1
+
+# lets --realtime (SCHED_FIFO + mlockall) and *BUFFORCE work without full root
+User=r6route
+AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK CAP_NET_ADMIN
+LimitMEMLOCK=infinity
+LimitRTPRIO=99
+Nice=-10
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+
+[Install]
+WantedBy=multi-user.target

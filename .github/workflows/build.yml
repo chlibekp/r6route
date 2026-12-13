@@ -1,0 +1,162 @@
+name: build
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  WINDIVERT_VERSION: "2.2.2"
+  WINDIVERT_SHA256: "63cb41763bb4b20f600b6de04e991a9c2be73279e317d4d82f237b150c5f3f15"
+
+jobs:
+  client:
+    name: client (windows exe)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: client/go.mod
+          cache-dependency-path: client/go.sum
+
+      - name: Version
+        id: ver
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF#refs/tags/v}"; else v="0.0.0-$(git rev-parse --short HEAD)"; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: |
+          go vet ./...
+          GOOS=windows go vet ./...
+          go test ./...
+
+      - name: Fetch WinDivert (pinned + checksum verified)
+        run: |
+          curl -fsSL -o /tmp/windivert.zip \
+            "https://github.com/basil00/WinDivert/releases/download/v${WINDIVERT_VERSION}/WinDivert-${WINDIVERT_VERSION}-A.zip"
+          echo "${WINDIVERT_SHA256}  /tmp/windivert.zip" | sha256sum -c -
+          unzip -q /tmp/windivert.zip -d /tmp/windivert
+          src="/tmp/windivert/WinDivert-${WINDIVERT_VERSION}-A"
+          cp "$src/x64/WinDivert.dll" "$src/x64/WinDivert64.sys" internal/divert/assets/
+          cp "$src/LICENSE" /tmp/WinDivert-LICENSE.txt
+
+      - name: Build r6route.exe
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p ../dist/r6route
+          go build -tags windivert_embed -trimpath \
+            -ldflags "-s -w -X main.version=${{ steps.ver.outputs.version }}" \
+            -o ../dist/r6route/r6route.exe .
+
+      - name: Package
+        run: |
+          cp r6route.example.json ../dist/r6route/r6route.example.json
+          cp ../README.md ../dist/r6route/README.md
+          cp /tmp/WinDivert-LICENSE.txt ../dist/r6route/WinDivert-LICENSE.txt
+          cd ../dist && zip -9 -r "r6route-windows-amd64.zip" r6route
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r6route-windows-amd64
+          path: dist/r6route-windows-amd64.zip
+          if-no-files-found: error
+
+  client-smoke:
+    name: client smoke test (windows)
+    needs: client
+    runs-on: windows-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r6route-windows-amd64
+      - name: Run
+        shell: pwsh
+        run: |
+          Expand-Archive r6route-windows-amd64.zip -DestinationPath .
+          .\r6route\r6route.exe version
+          .\r6route\r6route.exe help
+
+  server:
+    name: server (linux)
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            name: r6route-server-linux-amd64
+          - target: aarch64-unknown-linux-musl
+            name: r6route-server-linux-arm64
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+          key: ${{ matrix.target }}
+
+      - name: Test
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: cargo test --release
+
+      - name: Install cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            cargo install cross --locked --version 0.2.5
+          fi
+
+      - name: Build
+        run: |
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-musl" ]; then
+            cross build --release --target ${{ matrix.target }}
+          else
+            cargo build --release --target ${{ matrix.target }}
+          fi
+          mkdir -p ../dist
+          cp target/${{ matrix.target }}/release/r6route-server ../dist/${{ matrix.name }}
+          cd ../dist && tar czf ${{ matrix.name }}.tar.gz ${{ matrix.name }} -C ../deploy .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: dist/${{ matrix.name }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [client, client-smoke, server]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

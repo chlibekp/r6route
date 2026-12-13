@@ -1,0 +1,14 @@
+{
+  "servers": [
+    { "name": "Frankfurt", "addr": "203.0.113.10:7000" },
+    { "name": "Amsterdam", "addr": "203.0.113.20:7000" }
+  ],
+  "key": "paste the output of `r6route-server keygen` here",
+  "paths": 4,
+  "dup": 2,
+  "bind": [],
+  "processes": ["RainbowSix.exe", "RainbowSix_Vulkan.exe", "RainbowSix_DX11.exe", "RainbowSix_BE.exe"],
+  "ping_interval_ms": 50,
+  "high_priority": true,
+  "timer_resolution": true
+}
