@@ -98,7 +98,9 @@ pub fn pin_cpu(cpu: usize) -> Result<(), String> {
 pub fn realtime(prio: i32) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     unsafe {
-        let p = libc::sched_param { sched_priority: prio };
+        // zeroed + field set: musl's sched_param has extra (SCHED_SPORADIC) fields
+        let mut p: libc::sched_param = std::mem::zeroed();
+        p.sched_priority = prio;
         if libc::sched_setscheduler(0, libc::SCHED_FIFO, &p) != 0 {
             return Err(format!("SCHED_FIFO: {}", io::Error::last_os_error()));
         }
