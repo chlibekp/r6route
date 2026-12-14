@@ -56,7 +56,8 @@ struct Cli {
     #[arg(long, default_value = "0.0.0.0")]
     upstream_bind: Ipv4Addr,
 
-    /// Spin instead of sleeping in epoll: lowest latency, burns one CPU core.
+    /// Spin instead of sleeping in epoll while a client is connected and traffic
+    /// flows (lowest latency, burns one CPU core); idle relays sleep normally.
     #[arg(long)]
     busy_poll: bool,
 

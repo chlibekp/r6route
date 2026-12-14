@@ -21,6 +21,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const UP_BASE: usize = 1 << 20;
+/// Busy polling stops after this long without any packet.
+const BUSY_IDLE: Duration = Duration::from_secs(2);
 const PATH_ALIVE: Duration = Duration::from_secs(3);
 const MAX_UPSTREAMS_PER_SESSION: usize = 32;
 const MAX_ALLOWED_REMOTES: usize = 64;
@@ -155,12 +157,27 @@ impl Relay {
         let mut buf = vec![0u8; 65536 + DATA_HDR + TAG];
         let mut next_house = Instant::now() + Duration::from_secs(1);
         let mut next_stats = Instant::now() + self.cfg.stats_every;
-        let timeout = if self.cfg.busy_poll {
-            Some(Duration::ZERO)
-        } else {
-            Some(Duration::from_millis(200))
-        };
+        // Adaptive busy polling: spin only while a client is connected and
+        // packets are flowing; otherwise sleep in epoll like any idle daemon.
+        let mut last_rx = Instant::now().checked_sub(BUSY_IDLE).unwrap_or_else(Instant::now);
+        let mut spinning = false;
         loop {
+            let hot = self.cfg.busy_poll
+                && !self.sessions.is_empty()
+                && last_rx.elapsed() < BUSY_IDLE;
+            if hot != spinning {
+                spinning = hot;
+                if hot {
+                    log!("busy-poll on ({} session(s) active)", self.sessions.len());
+                } else if self.cfg.busy_poll {
+                    log!("busy-poll paused (idle), sleeping in epoll");
+                }
+            }
+            let timeout = if hot {
+                Some(Duration::ZERO)
+            } else {
+                Some(Duration::from_millis(200))
+            };
             if let Err(e) = self.poll.poll(&mut events, timeout) {
                 if e.kind() == ErrorKind::Interrupted {
                     continue;
@@ -168,11 +185,12 @@ impl Relay {
                 return Err(e);
             }
             if events.is_empty() {
-                if self.cfg.busy_poll {
+                if hot {
                     std::hint::spin_loop();
                 }
             } else {
                 let now = Instant::now();
+                last_rx = now;
                 for ev in events.iter() {
                     let t = ev.token().0;
                     if t < UP_BASE {
