@@ -5,7 +5,6 @@ package capture
 import (
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"net/netip"
 	"runtime"
 	"slices"
@@ -143,27 +142,7 @@ func (d *Divert) scan() {
 }
 
 func (d *Divert) filter(ports []uint16) string {
-	var b strings.Builder
-	b.WriteString("outbound and !loopback and ip and udp and (")
-	for i, p := range ports {
-		if i > 0 {
-			b.WriteString(" or ")
-		}
-		fmt.Fprintf(&b, "udp.SrcPort == %d", p)
-	}
-	b.WriteString(")")
-	// never touch LAN / multicast / CGNAT traffic
-	for _, r := range [][2]string{
-		{"10.0.0.0", "10.255.255.255"}, {"172.16.0.0", "172.31.255.255"}, {"192.168.0.0", "192.168.255.255"},
-		{"127.0.0.0", "127.255.255.255"}, {"169.254.0.0", "169.254.255.255"}, {"100.64.0.0", "100.127.255.255"},
-		{"224.0.0.0", "255.255.255.255"},
-	} {
-		fmt.Fprintf(&b, " and !(ip.DstAddr >= %s and ip.DstAddr <= %s)", r[0], r[1])
-	}
-	for _, a := range *d.excl.Load() {
-		fmt.Fprintf(&b, " and ip.DstAddr != %s", a)
-	}
-	return b.String()
+	return BuildFilter(ports, *d.excl.Load())
 }
 
 // swap must be called with d.mu held.
@@ -173,7 +152,8 @@ func (d *Divert) swap(ports []uint16) {
 	}
 	var nh *divert.Handle
 	if len(ports) > 0 {
-		h, err := divert.Open(d.filter(ports), divert.LayerNetwork, 0, 0)
+		f := d.filter(ports)
+		h, err := divert.Open(f, divert.LayerNetwork, 0, 0)
 		if err != nil {
 			if d.note != err.Error() {
 				d.logf("capture failed: %v", err)

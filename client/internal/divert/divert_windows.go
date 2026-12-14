@@ -69,7 +69,7 @@ var (
 	loadErr  error
 	dllPath  string
 
-	pOpen, pRecvEx, pSend, pShutdown, pClose, pSetParam *windows.Proc
+	pOpen, pRecvEx, pSend, pShutdown, pClose, pSetParam, pCompile *windows.Proc
 )
 
 // Load locates (or extracts) WinDivert.dll + WinDivert64.sys and loads them.
@@ -97,6 +97,7 @@ func load() error {
 	}{
 		{&pOpen, "WinDivertOpen"}, {&pRecvEx, "WinDivertRecvEx"}, {&pSend, "WinDivertSend"},
 		{&pShutdown, "WinDivertShutdown"}, {&pClose, "WinDivertClose"}, {&pSetParam, "WinDivertSetParam"},
+		{&pCompile, "WinDivertHelperCompileFilter"},
 	} {
 		if *p.dst, err = dll.FindProc(p.name); err != nil {
 			return err
@@ -171,9 +172,44 @@ func Open(filter string, layer int, priority int16, flags uint64) (*Handle, erro
 	}
 	r, _, e := pOpen.Call(uintptr(unsafe.Pointer(f)), uintptr(layer), uintptr(priority), uintptr(flags))
 	if r == uintptr(windows.InvalidHandle) {
+		if en, ok := e.(syscall.Errno); ok && en == 87 {
+			if ferr := CheckFilter(filter, layer); ferr != nil {
+				return nil, ferr
+			}
+		}
 		return nil, explain(e)
 	}
 	return &Handle{h: r}, nil
+}
+
+// CheckFilter compiles a filter in user mode and reports where it is wrong.
+func CheckFilter(filter string, layer int) error {
+	if err := Load(); err != nil {
+		return err
+	}
+	f, err := syscall.BytePtrFromString(filter)
+	if err != nil {
+		return err
+	}
+	var errStr *byte
+	var errPos uint32
+	r, _, _ := pCompile.Call(uintptr(unsafe.Pointer(f)), uintptr(layer), 0, 0,
+		uintptr(unsafe.Pointer(&errStr)), uintptr(unsafe.Pointer(&errPos)))
+	if r != 0 {
+		return nil
+	}
+	msg := "invalid"
+	if errStr != nil {
+		msg = windows.BytePtrToString(errStr)
+	}
+	near := filter
+	if int(errPos) < len(filter) {
+		near = filter[errPos:]
+	}
+	if len(near) > 40 {
+		near = near[:40] + "…"
+	}
+	return fmt.Errorf("WinDivert filter error: %s at position %d (%q)", msg, errPos, near)
 }
 
 func explain(e error) error {
