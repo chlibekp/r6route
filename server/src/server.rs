@@ -8,6 +8,12 @@
 //! Game side: one upstream socket per (session, game local port), i.e.
 //! endpoint-independent NAT mapping: the game server always sees the same
 //! relay ip:port for a given game socket, exactly like a normal home router.
+//!
+//! Hairpin: two players on the same relay (e.g. a squad) see each other at
+//! the relay's own address. A client marks such packets with destination
+//! 0.0.0.0:<relay port>; they are handed straight to the session owning that
+//! upstream port instead of being sent to our own public IP (which cloud 1:1
+//! NAT usually drops). The receiving client reads 0.0.0.0 as "the relay".
 
 use crate::proto::*;
 use crate::tune::{udp_socket, SockOpts};
@@ -87,6 +93,7 @@ struct Session {
 
 struct Upstream {
     sock: UdpSocket,
+    port: u16,
     sid: u64,
     game_port: u16,
     allowed: Vec<u32>,
@@ -105,6 +112,8 @@ pub struct Relay {
     sessions: IdMap<Session>,
     ups: Vec<Option<Upstream>>,
     free: Vec<usize>,
+    /// local port of each upstream socket -> slot (for hairpin delivery)
+    by_port: HashMap<u16, usize>,
     opts: SockOpts,
     ports: Vec<u16>,
     // global counters for the periodic stats line
@@ -140,6 +149,7 @@ impl Relay {
             sessions: IdMap::default(),
             ups: Vec::new(),
             free: Vec::new(),
+            by_port: HashMap::new(),
             opts,
             ports,
             g_up: 0,
@@ -297,7 +307,8 @@ impl Relay {
         let game_port = u16le(pkt, 16);
         let ip = Ipv4Addr::new(pkt[18], pkt[19], pkt[20], pkt[21]);
         let port = u16le(pkt, 22);
-        if !self.cfg.allow_private && !is_public(ip) {
+        let hairpin = ip.is_unspecified();
+        if !hairpin && !self.cfg.allow_private && !is_public(ip) {
             return;
         }
         let payload_end = pkt.len() - TAG;
@@ -316,6 +327,7 @@ impl Relay {
                     &self.poll,
                     &mut self.ups,
                     &mut self.free,
+                    &mut self.by_port,
                     &self.opts,
                     self.cfg.upstream_bind,
                     sid,
@@ -324,12 +336,12 @@ impl Relay {
                 ) {
                     Ok(slot) => {
                         s.upstreams.push((game_port, slot));
-                        if let Some(Ok(a)) = self.ups[slot].as_ref().map(|u| u.sock.local_addr()) {
+                        if let Some(u) = self.ups[slot].as_ref() {
                             log!(
                                 "session {:016x}: game port {} mapped to relay port {} (first dst {}:{})",
                                 sid,
                                 game_port,
-                                a.port(),
+                                u.port,
                                 ip,
                                 port
                             );
@@ -352,9 +364,30 @@ impl Relay {
             }
             up.allowed.push(ipn);
         }
-        let _ = up
-            .sock
-            .send_to(&pkt[DATA_HDR..payload_end], SocketAddr::V4(SocketAddrV4::new(ip, port)));
+        // Another player on this relay: deliver it to the session that owns
+        // the destination port, as if it had arrived from the internet.
+        let peer = if hairpin { self.by_port.get(&port).copied() } else { None };
+        let Some(dst) = peer else {
+            // Not another player: a real destination. "The relay itself" on
+            // a port we don't own only makes sense in local tests.
+            let to = match (hairpin, self.cfg.allow_private) {
+                (false, _) => ip,
+                (true, true) => Ipv4Addr::LOCALHOST,
+                (true, false) => return,
+            };
+            let _ = up
+                .sock
+                .send_to(&pkt[DATA_HDR..payload_end], SocketAddr::V4(SocketAddrV4::new(to, port)));
+            return;
+        };
+        let src_port = up.port;
+        let Some(to) = self.ups[dst].as_mut() else { return };
+        if !self.cfg.full_cone && !to.allowed.contains(&0) {
+            return;
+        }
+        to.last_used = now;
+        let n = payload_end - DATA_HDR;
+        self.send_down(dst, SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, src_port), pkt, n, now);
     }
 
     fn on_ping(&mut self, li: usize, pkt: &mut [u8], from: SocketAddr, now: Instant) {
@@ -536,51 +569,57 @@ impl Relay {
                 continue; // address restricted filtering
             }
             up.last_used = now;
-            let (sid, game_port) = (up.sid, up.game_port);
-            let Some(s) = self.sessions.get_mut(&sid) else { continue };
+            self.send_down(slot, from, buf, n, now);
+        }
+    }
 
-            // choose the paths: client's active mask, alive ones only
-            let mut targets = [0usize; MAX_PATHS];
-            let mut nt = 0;
+    /// Sends a game datagram for upstream `slot` to its client. The payload
+    /// (n bytes) is at buf[DATA_HDR..]; the header and tag are written around it.
+    fn send_down(&mut self, slot: usize, from: SocketAddrV4, buf: &mut [u8], n: usize, now: Instant) {
+        let Some(up) = self.ups[slot].as_ref() else { return };
+        let (sid, game_port) = (up.sid, up.game_port);
+        let Some(s) = self.sessions.get_mut(&sid) else { return };
+        // choose the paths: client's active mask, alive ones only
+        let mut targets = [0usize; MAX_PATHS];
+        let mut nt = 0;
+        for (i, p) in s.paths.iter().enumerate() {
+            if let Some(p) = p {
+                if s.active_mask & (1 << i) != 0 && now.duration_since(p.last_seen) < PATH_ALIVE {
+                    targets[nt] = i;
+                    nt += 1;
+                }
+            }
+        }
+        if nt == 0 {
+            // nothing in the mask is alive: flood every path we know about
             for (i, p) in s.paths.iter().enumerate() {
-                if let Some(p) = p {
-                    if s.active_mask & (1 << i) != 0 && now.duration_since(p.last_seen) < PATH_ALIVE {
-                        targets[nt] = i;
-                        nt += 1;
-                    }
+                if p.is_some() {
+                    targets[nt] = i;
+                    nt += 1;
                 }
             }
-            if nt == 0 {
-                // nothing in the mask is alive: flood every path we know about
-                for (i, p) in s.paths.iter().enumerate() {
-                    if p.is_some() {
-                        targets[nt] = i;
-                        nt += 1;
-                    }
-                }
-            }
-            if nt == 0 {
-                continue;
-            }
-            s.down_seq = s.down_seq.wrapping_add(1);
-            let total = DATA_HDR + n + TAG;
-            buf[0] = T_DATA;
-            put64(buf, 2, sid);
-            buf[10] = 0;
-            buf[11] = nt as u8;
-            put32(buf, 12, s.down_seq);
-            put16(buf, 16, game_port);
-            buf[18..22].copy_from_slice(&from.ip().octets());
-            put16(buf, 22, from.port());
-            s.down_pkts += 1;
-            s.down_bytes += n as u64;
-            self.g_down += 1;
-            for &pi in &targets[..nt] {
-                let p = s.paths[pi].unwrap();
-                buf[1] = pi as u8;
-                seal(&s.key, &mut buf[..total]);
-                let _ = self.listeners[p.listener].sock.send_to(&buf[..total], p.addr);
-            }
+        }
+        if nt == 0 {
+            return;
+        }
+        s.down_seq = s.down_seq.wrapping_add(1);
+        let total = DATA_HDR + n + TAG;
+        buf[0] = T_DATA;
+        put64(buf, 2, sid);
+        buf[10] = 0;
+        buf[11] = nt as u8;
+        put32(buf, 12, s.down_seq);
+        put16(buf, 16, game_port);
+        buf[18..22].copy_from_slice(&from.ip().octets());
+        put16(buf, 22, from.port());
+        s.down_pkts += 1;
+        s.down_bytes += n as u64;
+        self.g_down += 1;
+        for &pi in &targets[..nt] {
+            let p = s.paths[pi].unwrap();
+            buf[1] = pi as u8;
+            seal(&s.key, &mut buf[..total]);
+            let _ = self.listeners[p.listener].sock.send_to(&buf[..total], p.addr);
         }
     }
 
@@ -617,6 +656,9 @@ impl Relay {
     fn drop_upstream(&mut self, slot: usize) {
         if let Some(mut u) = self.ups[slot].take() {
             let _ = self.poll.registry().deregister(&mut u.sock);
+            if self.by_port.get(&u.port) == Some(&slot) {
+                self.by_port.remove(&u.port);
+            }
             self.free.push(slot);
         }
     }
@@ -649,6 +691,7 @@ fn create_upstream(
     poll: &Poll,
     ups: &mut Vec<Option<Upstream>>,
     free: &mut Vec<usize>,
+    by_port: &mut HashMap<u16, usize>,
     opts: &SockOpts,
     bind: Ipv4Addr,
     sid: u64,
@@ -656,6 +699,7 @@ fn create_upstream(
     now: Instant,
 ) -> io::Result<usize> {
     let std = udp_socket(SocketAddr::V4(SocketAddrV4::new(bind, 0)), opts)?;
+    let port = std.local_addr()?.port();
     let mut sock = UdpSocket::from_std(std);
     let slot = match free.pop() {
         Some(s) => s,
@@ -666,8 +710,10 @@ fn create_upstream(
     };
     poll.registry()
         .register(&mut sock, Token(UP_BASE + slot), Interest::READABLE)?;
+    by_port.insert(port, slot);
     ups[slot] = Some(Upstream {
         sock,
+        port,
         sid,
         game_port,
         allowed: Vec::new(),

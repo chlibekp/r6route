@@ -36,6 +36,11 @@ const (
 	ProbeAckLen = 22
 )
 
+// RelaySelf as a DATA ip means "the relay's own public address": another
+// player on the same relay, at one of the relay's game-side ports. The relay
+// hands those packets over internally (hairpin), see server.rs.
+var RelaySelf = [4]byte{0, 0, 0, 0}
+
 type Key [32]byte
 
 // DerivePSK turns the user's secret string into the pre-shared key.

@@ -66,6 +66,10 @@ itself was restarted, the client re-handshook within about 30 ms of the relay co
 * **Open NAT on the relay:** each game socket keeps one fixed relay port (endpoint-independent
   mapping, so the game server always sees a stable address) and replies are accepted from any
   address (full cone, like "Open NAT"). Use `--restricted-nat` for address-restricted filtering.
+* **Squads on one relay (hairpin):** when you and a friend both use the same relay, the game sees
+  each of you at the relay's address and tries to reach the other one there. The client tunnels those
+  packets too, and the relay hands them straight to the other player's session instead of sending
+  them to its own public IP (which most cloud networks drop). This needs an updated client **and** relay.
 * **No address change mid-connection:** while the game runs, every outbound UDP packet is classified
   by its source port. A new port gets a synchronous lookup in the system UDP table, so even the
   first packet of a new game socket goes through the relay.

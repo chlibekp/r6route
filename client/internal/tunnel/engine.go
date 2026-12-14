@@ -160,7 +160,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		return err
 	}
 	e.server.Store(&addr)
-	e.cap.Exclude(addr.Addr())
+	e.cap.Exclude(addr)
 	if err := e.cap.Start(e.onGame, e.Logf); err != nil {
 		return err
 	}
@@ -172,7 +172,7 @@ func (e *Engine) Run(ctx context.Context) error {
 		}
 		if a, err := resolve(e.cfg.Server); err == nil && a != *e.server.Load() {
 			e.server.Store(&a)
-			e.cap.Exclude(a.Addr())
+			e.cap.Exclude(a)
 		}
 		s, err := e.handshake(ctx)
 		if err != nil {
@@ -188,6 +188,9 @@ func (e *Engine) Run(ctx context.Context) error {
 			continue
 		}
 		backoff = 500 * time.Millisecond
+		for _, p := range s.paths {
+			e.cap.Exclude(p.Remote)
+		}
 		e.sess.Store(s)
 		e.state.Store(StateConnected)
 		e.Logf("connected: session %016x, %d paths, relay ports %v", s.sid, len(s.paths), s.ports)
@@ -378,6 +381,11 @@ func (e *Engine) onGame(p *capture.Packet) {
 	proto.Put32(b, 12, s.upSeq.Add(1))
 	proto.Put16(b, 16, p.GamePort)
 	copy(b[18:22], p.RemoteIP[:])
+	if srv := e.server.Load(); srv != nil && srv.Addr().As4() == p.RemoteIP {
+		// another player on this relay (e.g. a squad mate): the relay hands
+		// it over internally instead of sending it to its own public IP
+		copy(b[18:22], proto.RelaySelf[:])
+	}
 	proto.Put16(b, 22, p.RemotePort)
 	copy(b[proto.DataHdr:], p.Payload)
 	for _, id := range order { // best path first
@@ -438,6 +446,14 @@ func (e *Engine) reader(s *session, p *Path) {
 			gport := proto.U16(pkt, 16)
 			var rip [4]byte
 			copy(rip[:], pkt[18:22])
+			if rip == proto.RelaySelf {
+				// from another player on this relay: it must look like it
+				// came from the relay's public address, where the game
+				// expects that player to be
+				if srv := e.server.Load(); srv != nil {
+					rip = srv.Addr().As4()
+				}
+			}
 			rport := proto.U16(pkt, 22)
 			pl := n - proto.DataHdr - proto.TagLen
 			if err := e.cap.Inject(gport, rip, rport, buf, pre+proto.DataHdr, pl); err != nil {

@@ -96,7 +96,7 @@ func (f *Forward) Inject(gamePort uint16, rip [4]byte, rport uint16, buf []byte,
 	return err
 }
 
-func (f *Forward) Exclude(netip.Addr) {}
+func (f *Forward) Exclude(netip.AddrPort) {}
 
 func (f *Forward) Info() Info {
 	var ports []uint16

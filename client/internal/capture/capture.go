@@ -35,8 +35,10 @@ type Capture interface {
 	// Inject delivers buf[off:off+n] to the game as if it came from rip:rport.
 	// off must be >= Headroom; buf[off-Headroom:off] may be overwritten.
 	Inject(gamePort uint16, rip [4]byte, rport uint16, buf []byte, off, n int) error
-	// Exclude makes sure traffic to this address is never captured.
-	Exclude(addr netip.Addr)
+	// Exclude makes sure traffic to this address and port (the relay's
+	// tunnel ports) is never captured. Game traffic to other ports of the
+	// same host is still captured: that is another player on the relay.
+	Exclude(addr netip.AddrPort)
 	Info() Info
 	Close()
 }

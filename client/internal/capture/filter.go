@@ -3,6 +3,7 @@ package capture
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -24,7 +25,7 @@ var excludedRanges = [][2]string{
 // WinDivert's grammar only allows `not`/`!` in front of a single test
 // (TEST := TEST0 | not TEST0), never in front of a parenthesised
 // expression, so ranges are excluded as (x < lo or x > hi).
-func BuildFilter(ports []uint16, excl []netip.Addr) string {
+func BuildFilter(ports []uint16, excl []netip.AddrPort) string {
 	var b strings.Builder
 	b.WriteString("outbound and !loopback and ip and udp and udp.DstPort != 53")
 	if len(ports) > 0 {
@@ -41,10 +42,31 @@ func BuildFilter(ports []uint16, excl []netip.Addr) string {
 		fmt.Fprintf(&b, " and (ip.DstAddr < %s or ip.DstAddr > %s)", r[0], r[1])
 	}
 	b.WriteString(" and ip.DstAddr < 224.0.0.0")
-	for _, a := range excl {
-		if a.Is4() || a.Is4In6() {
-			fmt.Fprintf(&b, " and ip.DstAddr != %s", a.Unmap())
+	// relay tunnel ports, grouped per address:
+	// (ip.DstAddr != A or (udp.DstPort != p1 and udp.DstPort != p2))
+	var addrs []netip.Addr
+	byAddr := map[netip.Addr][]uint16{}
+	for _, ap := range excl {
+		a := ap.Addr().Unmap()
+		if !a.Is4() {
+			continue
 		}
+		if _, ok := byAddr[a]; !ok {
+			addrs = append(addrs, a)
+		}
+		if !slices.Contains(byAddr[a], ap.Port()) {
+			byAddr[a] = append(byAddr[a], ap.Port())
+		}
+	}
+	for _, a := range addrs {
+		fmt.Fprintf(&b, " and (ip.DstAddr != %s or (", a)
+		for i, p := range byAddr[a] {
+			if i > 0 {
+				b.WriteString(" and ")
+			}
+			fmt.Fprintf(&b, "udp.DstPort != %d", p)
+		}
+		b.WriteString("))")
 	}
 	return b.String()
 }

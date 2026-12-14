@@ -9,8 +9,17 @@ import (
 
 func TestBuildFilterGrammar(t *testing.T) {
 	checkFilter(t, BuildFilter(nil, nil), nil)
-	f := BuildFilter([]uint16{50123, 3074}, []netip.Addr{netip.MustParseAddr("::ffff:203.0.113.10")})
-	checkFilter(t, f, []string{"udp.SrcPort == 50123 or udp.SrcPort == 3074", "ip.DstAddr != 203.0.113.10"})
+	f := BuildFilter([]uint16{50123, 3074}, []netip.AddrPort{
+		netip.MustParseAddrPort("[::ffff:203.0.113.10]:7000"),
+		netip.MustParseAddrPort("203.0.113.10:7001"),
+		netip.MustParseAddrPort("203.0.113.10:7000"),
+		netip.MustParseAddrPort("198.51.100.1:7000"),
+	})
+	checkFilter(t, f, []string{
+		"udp.SrcPort == 50123 or udp.SrcPort == 3074",
+		"(ip.DstAddr != 203.0.113.10 or (udp.DstPort != 7000 and udp.DstPort != 7001))",
+		"(ip.DstAddr != 198.51.100.1 or (udp.DstPort != 7000))",
+	})
 }
 
 func checkFilter(t *testing.T, f string, want []string) {

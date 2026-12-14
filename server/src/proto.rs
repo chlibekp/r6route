@@ -15,6 +15,9 @@
 //! PROBE     c->s  [8][0][nonce u64]                                            tag(psk)     = 18
 //! PROBE_ACK s->c  [9][0][nonce u64][sessions u16][rsv u16]                     tag(psk)     = 22
 //! ```
+//!
+//! DATA ip 0.0.0.0 means "the relay itself": another player on this relay,
+//! reached at one of its game-side ports (hairpin, see server.rs).
 
 pub const VERSION: u16 = 1;
 pub const TAG: usize = 8;

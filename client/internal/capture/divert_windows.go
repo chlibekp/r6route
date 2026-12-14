@@ -51,7 +51,7 @@ type Divert struct {
 	inj   *divert.Handle
 	infos []atomic.Pointer[portInfo] // indexed by game port: lock free lookup
 	ipID  atomic.Uint32
-	excl  atomic.Pointer[[]netip.Addr]
+	excl  atomic.Pointer[[]netip.AddrPort]
 
 	stop chan struct{}
 	wg   sync.WaitGroup
@@ -95,13 +95,17 @@ func newDivert(processNames []string) (*Divert, error) {
 		cls:   make([]atomic.Uint32, 65536),
 		clsAt: make([]atomic.Int64, 65536),
 	}
-	d.excl.Store(&[]netip.Addr{})
+	d.excl.Store(&[]netip.AddrPort{})
 	d.gamePids.Store(&map[uint32]bool{})
 	return d, nil
 }
 
-func (d *Divert) Exclude(a netip.Addr) {
+func (d *Divert) Exclude(a netip.AddrPort) {
+	a = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
 	old := *d.excl.Load()
+	if slices.Contains(old, a) {
+		return
+	}
 	n := append(slices.Clone(old), a)
 	d.excl.Store(&n)
 }
@@ -297,12 +301,12 @@ func (d *Divert) handle(h *divert.Handle, p []byte, a *divert.Address, pkt *Pack
 	var dst [4]byte
 	copy(dst[:], p[16:20])
 	if ex := *d.excl.Load(); len(ex) > 0 {
-		da := netip.AddrFrom4(dst)
-		for _, e := range ex {
-			if e.Unmap() == da {
-				_ = h.Send(p, a)
-				return
-			}
+		// the relay's tunnel ports (r6route's own traffic); only reaches
+		// here for ports learnt after the filter was built
+		da := netip.AddrPortFrom(netip.AddrFrom4(dst), binary.BigEndian.Uint16(p[ihl+2:]))
+		if slices.Contains(ex, da) {
+			_ = h.Send(p, a)
+			return
 		}
 	}
 	sport := binary.BigEndian.Uint16(p[ihl:])
