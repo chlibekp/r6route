@@ -31,15 +31,18 @@ func (f *flow) addUp(n int) {
 	f.last.Store(time.Now().UnixNano())
 }
 
-func (f *flow) addDown(n int) {
-	f.down.Add(1)
+// addDown returns true for the first reply on this flow.
+func (f *flow) addDown(n int) bool {
+	first := f.down.Add(1) == 1
 	f.downB.Add(uint64(n))
 	f.last.Store(time.Now().UnixNano())
+	return first
 }
 
 type flowTable struct {
-	mu sync.RWMutex
-	m  map[flowKey]*flow
+	mu    sync.RWMutex
+	m     map[flowKey]*flow
+	onNew func(flowKey)
 }
 
 func (t *flowTable) get(k flowKey) *flow {
@@ -62,6 +65,9 @@ func (t *flowTable) get(k flowKey) *flow {
 		}
 		f = &flow{first: time.Now()}
 		t.m[k] = f
+		if t.onNew != nil {
+			t.onNew(k)
+		}
 	}
 	return f
 }

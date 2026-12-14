@@ -130,6 +130,9 @@ func New(cfg Config, c capture.Capture) *Engine {
 	}
 	e.dup.Store(int32(min(cfg.Dup, cfg.Paths)))
 	e.flows.m = map[flowKey]*flow{}
+	e.flows.onNew = func(k flowKey) {
+		e.Logf("game :%d → %s sent via relay", k.gport, addrString(k.ip, k.port))
+	}
 	return e
 }
 
@@ -442,7 +445,9 @@ func (e *Engine) reader(s *session, p *Path) {
 			}
 			e.downPkts.Add(1)
 			e.downBytes.Add(uint64(pl))
-			e.flows.get(flowKey{gport, rip, rport}).addDown(pl)
+			if e.flows.get(flowKey{gport, rip, rport}).addDown(pl) {
+				e.Logf("%s answered through the relay", addrString(rip, rport))
+			}
 		case proto.TPong:
 			if n != proto.PongLen || !mac.Open(pkt) {
 				continue

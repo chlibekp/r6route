@@ -43,17 +43,19 @@ func FindProcesses(names []string) ([]Proc, error) {
 	return out, nil
 }
 
-// UDPPorts returns local IPv4 UDP ports owned by any of the pids.
-func UDPPorts(pids map[uint32]bool) ([]uint16, error) {
+// UDPOwners returns local IPv4 UDP port -> owning PID for every bound socket.
+func UDPOwners() (map[uint16]uint32, error) {
 	const afInet = 2
 	const udpTableOwnerPID = 1
 	size := uint32(64 * 1024)
 	var buf []byte
+	ok := false
 	for i := 0; i < 4; i++ {
 		buf = make([]byte, size)
 		r, _, _ := procGetExtendedUdpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)), 0,
 			afInet, udpTableOwnerPID, 0)
 		if r == 0 {
+			ok = true
 			break
 		}
 		if r != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
@@ -61,24 +63,21 @@ func UDPPorts(pids map[uint32]bool) ([]uint16, error) {
 		}
 		size += 4096
 	}
+	if !ok {
+		return nil, windows.ERROR_INSUFFICIENT_BUFFER
+	}
 	n := *(*uint32)(unsafe.Pointer(&buf[0]))
-	var ports []uint16
-	seen := map[uint16]bool{}
+	out := make(map[uint16]uint32, n)
 	for i := uint32(0); i < n; i++ {
 		off := 4 + int(i)*12
 		if off+12 > len(buf) {
 			break
 		}
 		row := buf[off : off+12]
-		pid := *(*uint32)(unsafe.Pointer(&row[8]))
-		if !pids[pid] {
-			continue
-		}
 		port := uint16(row[4])<<8 | uint16(row[5]) // network byte order in the low word
-		if port != 0 && !seen[port] {
-			seen[port] = true
-			ports = append(ports, port)
+		if port != 0 {
+			out[port] = *(*uint32)(unsafe.Pointer(&row[8]))
 		}
 	}
-	return ports, nil
+	return out, nil
 }

@@ -63,8 +63,12 @@ itself was restarted, the client re-handshook within about 30 ms of the relay co
   and while that happens the duplicate copies carry the traffic.
 * **Multi-NIC bonding** (`"bind": ["192.168.1.20", "192.168.43.7"]`): spread paths over
   Ethernet + Wi-Fi + phone tethering and survive one of them hiccupping.
-* **Endpoint-independent NAT on the relay:** each game socket keeps one fixed relay port, so the
-  game server always sees a stable address.
+* **Open NAT on the relay:** each game socket keeps one fixed relay port (endpoint-independent
+  mapping, so the game server always sees a stable address) and replies are accepted from any
+  address (full cone, like "Open NAT"). Use `--restricted-nat` for address-restricted filtering.
+* **No address change mid-connection:** while the game runs, every outbound UDP packet is classified
+  by its source port. A new port gets a synchronous lookup in the system UDP table, so even the
+  first packet of a new game socket goes through the relay.
 * **Instant recovery:** a restarted or expired relay answers with RESET and the client
   re-handshakes right away (no timeout wait).
 * **Automatic relay selection:** with several relays in the config, the client probes all of them
@@ -129,8 +133,9 @@ Run `r6route-server --help` to see every option.
 1. Download `r6route-windows-amd64.zip` from the Actions artifacts or a release and unzip it.
 2. Double-click `r6route.exe`. On first start it asks for the relay address and key, tests them and
    saves `r6route.json`. It then asks for admin rights, which WinDivert needs.
-3. Start Rainbow Six Siege. The dashboard shows when the game is detected and its traffic is
-   flowing through the relay.
+3. Start Rainbow Six Siege **after** r6route (a match that is already running can't be moved to the
+   relay). The event log shows every game flow being sent through the relay and the first reply
+   coming back.
 
 Keys: `+` / `-` change the redundancy live, `q` quits.
 

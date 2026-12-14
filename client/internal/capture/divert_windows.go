@@ -18,21 +18,35 @@ import (
 	"github.com/chlibekp/r6route/client/internal/winproc"
 )
 
-// Divert captures the game's UDP traffic with WinDivert: it finds the game
-// process, looks up the UDP ports its sockets are bound to, and diverts
-// outbound packets from those ports into the tunnel. Replies coming back
-// through the relay are injected as inbound packets that look exactly like
-// they came straight from the game server.
+// Divert captures the game's UDP traffic with WinDivert.
+//
+// While a game process is running, one handle diverts *all* outbound
+// internet UDP and every packet is classified by its source port: ports owned
+// by the game go into the tunnel, everything else is reinjected untouched. A
+// port seen for the first time is looked up synchronously in the system UDP
+// table, so even the very first packet of a brand new game socket goes
+// through the relay. (Polling for ports and swapping filters let the first
+// packets of a match go out directly; the game server then saw the client's
+// address change mid-handshake and rejected the connection.)
+//
+// Replies coming back through the relay are injected as inbound packets that
+// look exactly like they came straight from the game server.
 type Divert struct {
 	names []string
 	sink  Sink
 	logf  func(string, ...any)
 
-	mu       sync.Mutex
-	cur      *divert.Handle
-	curPorts []uint16
-	proc     winproc.Proc
-	note     string
+	mu    sync.Mutex // guards cur, procs, note, gamePorts
+	cur   *divert.Handle
+	procs []winproc.Proc
+	note  string
+
+	gamePids atomic.Pointer[map[uint32]bool]
+	cls      []atomic.Uint32 // per local port: clsUnknown / clsGame / clsOther
+	clsAt    []atomic.Int64  // when an "other" verdict was made (unix nano)
+
+	lookupMu    sync.Mutex
+	lastProcRef time.Time
 
 	inj   *divert.Handle
 	infos []atomic.Pointer[portInfo] // indexed by game port: lock free lookup
@@ -42,6 +56,14 @@ type Divert struct {
 	stop chan struct{}
 	wg   sync.WaitGroup
 }
+
+const (
+	clsUnknown = 0
+	clsGame    = 1
+	clsOther   = 2
+	// a non-game verdict is re-checked after this long (ports get reused)
+	otherTTL = 3 * time.Second
+)
 
 type portInfo struct {
 	local           [4]byte
@@ -67,8 +89,14 @@ func newDivert(processNames []string) (*Divert, error) {
 	if err != nil {
 		return nil, err
 	}
-	d := &Divert{names: processNames, inj: inj, infos: make([]atomic.Pointer[portInfo], 65536), stop: make(chan struct{})}
+	d := &Divert{
+		names: processNames, inj: inj, stop: make(chan struct{}),
+		infos: make([]atomic.Pointer[portInfo], 65536),
+		cls:   make([]atomic.Uint32, 65536),
+		clsAt: make([]atomic.Int64, 65536),
+	}
 	d.excl.Store(&[]netip.Addr{})
+	d.gamePids.Store(&map[uint32]bool{})
 	return d, nil
 }
 
@@ -80,79 +108,71 @@ func (d *Divert) Exclude(a netip.Addr) {
 
 func (d *Divert) Start(sink Sink, logf func(string, ...any)) error {
 	d.sink, d.logf = sink, logf
+	d.note = "waiting for " + strings.Join(d.names, " / ")
 	d.wg.Add(1)
 	go d.watch()
 	return nil
 }
 
-// watch polls for the game process and its sockets; when the set of ports
-// changes the capture handle is swapped for one with a new filter.
+// watch looks for the game process (fast while it isn't running) and keeps
+// the port classification in sync with the system UDP table.
 func (d *Divert) watch() {
 	defer d.wg.Done()
-	t := time.NewTicker(time.Second)
-	defer t.Stop()
-	d.scan()
 	for {
+		d.scan()
+		every := time.Second
+		d.mu.Lock()
+		if d.cur == nil {
+			every = 250 * time.Millisecond
+		}
+		d.mu.Unlock()
 		select {
 		case <-d.stop:
 			return
-		case <-t.C:
-			d.scan()
+		case <-time.After(every):
 		}
 	}
 }
 
-func (d *Divert) scan() {
+func (d *Divert) refreshProcs() []winproc.Proc {
 	procs, err := winproc.FindProcesses(d.names)
 	if err != nil {
-		return
+		return nil
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if len(procs) == 0 {
-		if d.proc.PID != 0 {
-			d.logf("game exited (%s pid %d)", d.proc.Name, d.proc.PID)
-		}
-		d.proc = winproc.Proc{}
-		d.note = "waiting for " + strings.Join(d.names, " / ")
-		d.swap(nil)
-		return
-	}
-	pids := map[uint32]bool{}
+	pids := make(map[uint32]bool, len(procs))
 	for _, p := range procs {
 		pids[p.PID] = true
 	}
-	if d.proc.PID == 0 || !pids[d.proc.PID] {
-		d.proc = procs[0]
-		d.logf("game detected: %s (pid %d)", d.proc.Name, d.proc.PID)
-	}
-	ports, err := winproc.UDPPorts(pids)
-	if err != nil {
-		return
-	}
-	slices.Sort(ports)
-	if len(ports) > 64 {
-		ports = ports[:64]
-	}
-	d.note = ""
-	if len(ports) == 0 {
-		d.note = "game running, no UDP sockets yet"
-	}
-	d.swap(ports)
+	d.gamePids.Store(&pids)
+	return procs
 }
 
-func (d *Divert) filter(ports []uint16) string {
-	return BuildFilter(ports, *d.excl.Load())
-}
-
-// swap must be called with d.mu held.
-func (d *Divert) swap(ports []uint16) {
-	if slices.Equal(ports, d.curPorts) && (d.cur != nil) == (len(ports) > 0) {
+func (d *Divert) scan() {
+	procs := d.refreshProcs()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, p := range procs {
+		if !slices.ContainsFunc(d.procs, func(o winproc.Proc) bool { return o.PID == p.PID }) {
+			d.logf("game detected: %s (pid %d)", p.Name, p.PID)
+		}
+	}
+	d.procs = procs
+	if len(procs) == 0 {
+		if d.cur != nil {
+			d.logf("game exited, capture stopped")
+			d.cur.Shutdown() // the loop goroutine closes it
+			d.cur = nil
+			for i := range d.cls {
+				d.cls[i].Store(clsUnknown)
+			}
+		}
+		if !strings.HasPrefix(d.note, "WinDivert") {
+			d.note = "waiting for " + strings.Join(d.names, " / ")
+		}
 		return
 	}
-	var nh *divert.Handle
-	if len(ports) > 0 {
-		f := d.filter(ports)
+	if d.cur == nil {
+		f := BuildFilter(nil, *d.excl.Load())
 		h, err := divert.Open(f, divert.LayerNetwork, 0, 0)
 		if err != nil {
 			if d.note != err.Error() {
@@ -163,16 +183,76 @@ func (d *Divert) swap(ports []uint16) {
 		}
 		_ = h.SetParam(divert.ParamQueueLength, 8192)
 		_ = h.SetParam(divert.ParamQueueTime, 250) // stale game packets are useless
+		d.cur = h
 		d.wg.Add(1)
 		go d.loop(h)
-		nh = h
-		d.logf("capturing game UDP ports %v", ports)
+		d.logf("capture armed: every new game socket goes through the relay")
 	}
-	if d.cur != nil {
-		// the loop goroutine closes the handle once its pending recv returns
-		d.cur.Shutdown()
+	d.note = ""
+	// authoritative refresh of which ports belong to the game
+	owners, err := winproc.UDPOwners()
+	if err != nil {
+		return
 	}
-	d.cur, d.curPorts = nh, ports
+	pids := *d.gamePids.Load()
+	for port, pid := range owners {
+		if pids[pid] && d.cls[port].Swap(clsGame) != clsGame {
+			d.logf("game socket :%d", port)
+		}
+	}
+	for port := range d.cls {
+		if d.cls[port].Load() == clsGame {
+			if pid, ok := owners[uint16(port)]; !ok || !pids[pid] {
+				d.cls[port].Store(clsUnknown)
+			}
+		}
+	}
+}
+
+// classify decides synchronously whether a local port belongs to the game.
+// Runs on the capture thread for the first packet of an unknown port.
+func (d *Divert) classify(port uint16) bool {
+	d.lookupMu.Lock()
+	defer d.lookupMu.Unlock()
+	// another lookup may have settled it meanwhile
+	if c := d.cls[port].Load(); c == clsGame {
+		return true
+	} else if c == clsOther && time.Since(time.Unix(0, d.clsAt[port].Load())) < otherTTL {
+		return false
+	}
+	owners, err := winproc.UDPOwners()
+	if err != nil {
+		return false
+	}
+	pid, ok := owners[port]
+	game := ok && (*d.gamePids.Load())[pid]
+	if ok && !game && time.Since(d.lastProcRef) > time.Second {
+		// maybe a game process that started after the last scan
+		d.lastProcRef = time.Now()
+		d.refreshProcs()
+		game = (*d.gamePids.Load())[pid]
+	}
+	if game {
+		if d.cls[port].Swap(clsGame) != clsGame {
+			d.logf("game socket :%d", port)
+		}
+		return true
+	}
+	d.clsAt[port].Store(time.Now().UnixNano())
+	d.cls[port].Store(clsOther)
+	return false
+}
+
+func (d *Divert) isGamePort(port uint16) bool {
+	switch d.cls[port].Load() {
+	case clsGame:
+		return true
+	case clsOther:
+		if time.Since(time.Unix(0, d.clsAt[port].Load())) < otherTTL {
+			return false
+		}
+	}
+	return d.classify(port)
 }
 
 func (d *Divert) loop(h *divert.Handle) {
@@ -219,13 +299,17 @@ func (d *Divert) handle(h *divert.Handle, p []byte, a *divert.Address, pkt *Pack
 	if ex := *d.excl.Load(); len(ex) > 0 {
 		da := netip.AddrFrom4(dst)
 		for _, e := range ex {
-			if e == da {
+			if e.Unmap() == da {
 				_ = h.Send(p, a)
 				return
 			}
 		}
 	}
 	sport := binary.BigEndian.Uint16(p[ihl:])
+	if !d.isGamePort(sport) {
+		_ = h.Send(p, a) // some other program: untouched
+		return
+	}
 	ulen := int(binary.BigEndian.Uint16(p[ihl+4:]))
 	end := len(p)
 	if ulen >= 8 && ihl+ulen <= len(p) {
@@ -261,11 +345,27 @@ func (d *Divert) Inject(gamePort uint16, rip [4]byte, rport uint16, buf []byte, 
 func (d *Divert) Info() Info {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var names []string
+	var pid uint32
+	for _, p := range d.procs {
+		if !slices.Contains(names, p.Name) {
+			names = append(names, p.Name)
+		}
+		if pid == 0 || !strings.Contains(strings.ToLower(p.Name), "_be") {
+			pid = p.PID
+		}
+	}
+	var ports []uint16
+	for i := range d.cls {
+		if d.cls[i].Load() == clsGame {
+			ports = append(ports, uint16(i))
+		}
+	}
 	return Info{
 		Mode:    "windivert",
-		Process: d.proc.Name,
-		PID:     d.proc.PID,
-		Ports:   slices.Clone(d.curPorts),
+		Process: strings.Join(names, " + "),
+		PID:     pid,
+		Ports:   ports,
 		Active:  d.cur != nil,
 		Note:    d.note,
 	}
@@ -274,7 +374,10 @@ func (d *Divert) Info() Info {
 func (d *Divert) Close() {
 	close(d.stop)
 	d.mu.Lock()
-	d.swap(nil)
+	if d.cur != nil {
+		d.cur.Shutdown()
+		d.cur = nil
+	}
 	d.mu.Unlock()
 	d.wg.Wait()
 	d.inj.Close()

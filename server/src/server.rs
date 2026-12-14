@@ -306,6 +306,16 @@ impl Relay {
                 ) {
                     Ok(slot) => {
                         s.upstreams.push((game_port, slot));
+                        if let Some(Ok(a)) = self.ups[slot].as_ref().map(|u| u.sock.local_addr()) {
+                            log!(
+                                "session {:016x}: game port {} mapped to relay port {} (first dst {}:{})",
+                                sid,
+                                game_port,
+                                a.port(),
+                                ip,
+                                port
+                            );
+                        }
                         slot
                     }
                     Err(e) => {

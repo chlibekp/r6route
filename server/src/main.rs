@@ -88,10 +88,11 @@ struct Cli {
     #[arg(long)]
     allow_private: bool,
 
-    /// Accept game packets from any remote on a mapped port (full cone NAT)
-    /// instead of only from addresses the client already talked to.
+    /// Only accept game packets from addresses the client already sent to
+    /// (address-restricted NAT). Default is full cone ("open NAT"): games do
+    /// NAT-type tests and connection handoffs from other server addresses.
     #[arg(long)]
-    full_cone: bool,
+    restricted_nat: bool,
 
     /// Seconds between stats log lines.
     #[arg(long, default_value_t = 60)]
@@ -149,7 +150,7 @@ fn main() {
         max_sessions: cli.max_sessions,
         session_timeout: Duration::from_secs(cli.session_timeout),
         allow_private: cli.allow_private,
-        full_cone: cli.full_cone,
+        full_cone: !cli.restricted_nat,
         stats_every: Duration::from_secs(cli.stats_every.max(1)),
     };
     let mut relay = match server::Relay::new(cfg) {

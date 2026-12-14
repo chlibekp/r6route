@@ -8,7 +8,13 @@ import (
 )
 
 func TestBuildFilterGrammar(t *testing.T) {
+	checkFilter(t, BuildFilter(nil, nil), nil)
 	f := BuildFilter([]uint16{50123, 3074}, []netip.Addr{netip.MustParseAddr("::ffff:203.0.113.10")})
+	checkFilter(t, f, []string{"udp.SrcPort == 50123 or udp.SrcPort == 3074", "ip.DstAddr != 203.0.113.10"})
+}
+
+func checkFilter(t *testing.T, f string, want []string) {
+	t.Helper()
 	// `not` may only precede a single test, never a parenthesised expression
 	if regexp.MustCompile(`(!|\bnot)\s*\(`).MatchString(f) {
 		t.Fatalf("negated parenthesis in filter: %s", f)
@@ -16,7 +22,7 @@ func TestBuildFilterGrammar(t *testing.T) {
 	if strings.Count(f, "(") != strings.Count(f, ")") {
 		t.Fatalf("unbalanced: %s", f)
 	}
-	for _, want := range []string{"udp.SrcPort == 50123 or udp.SrcPort == 3074", "ip.DstAddr != 203.0.113.10", "ip.DstAddr < 224.0.0.0"} {
+	for _, want := range append(want, "ip.DstAddr < 224.0.0.0", "udp.DstPort != 53") {
 		if !strings.Contains(f, want) {
 			t.Fatalf("missing %q in %s", want, f)
 		}

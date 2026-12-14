@@ -17,21 +17,26 @@ var excludedRanges = [][2]string{
 	{"192.168.0.0", "192.168.255.255"},
 }
 
-// BuildFilter returns the WinDivert filter for outbound game UDP traffic.
+// BuildFilter returns the WinDivert filter for outbound internet UDP. With
+// ports it is limited to those source ports; without, every port matches and
+// the capture decides per packet. DNS is never touched.
 //
 // WinDivert's grammar only allows `not`/`!` in front of a single test
 // (TEST := TEST0 | not TEST0), never in front of a parenthesised
 // expression, so ranges are excluded as (x < lo or x > hi).
 func BuildFilter(ports []uint16, excl []netip.Addr) string {
 	var b strings.Builder
-	b.WriteString("outbound and !loopback and ip and udp and (")
-	for i, p := range ports {
-		if i > 0 {
-			b.WriteString(" or ")
+	b.WriteString("outbound and !loopback and ip and udp and udp.DstPort != 53")
+	if len(ports) > 0 {
+		b.WriteString(" and (")
+		for i, p := range ports {
+			if i > 0 {
+				b.WriteString(" or ")
+			}
+			fmt.Fprintf(&b, "udp.SrcPort == %d", p)
 		}
-		fmt.Fprintf(&b, "udp.SrcPort == %d", p)
+		b.WriteString(")")
 	}
-	b.WriteString(")")
 	for _, r := range excludedRanges {
 		fmt.Fprintf(&b, " and (ip.DstAddr < %s or ip.DstAddr > %s)", r[0], r[1])
 	}
