@@ -161,6 +161,20 @@ r6route --forward 127.0.0.1:9000=1.2.3.4:27015   portable mode for any app/OS (n
 | `processes` | R6 exes | executables whose UDP traffic is accelerated |
 | `ping_interval_ms` | 50 | probe rate per path |
 | `high_priority` / `timer_resolution` | true | Windows scheduling tweaks |
+| `discord_presence` | true | show r6route's status as Discord Rich Presence (`--no-discord` turns it off for one run) |
+| `discord_app_id` | built in | Discord application id used for the presence |
+
+### Discord Rich Presence
+
+While Discord is running, your profile shows what r6route is doing, for example
+**Boosting Rainbow Six Siege · via Frankfurt · 23 ms · x2**, with the elapsed time. It shows the
+relay's name, never its address. If Discord isn't open, r6route checks again every 30 s and
+otherwise ignores it.
+
+Discord needs an application to show a presence. Create one at
+<https://discord.com/developers/applications> (its name is what appears after "Playing"), then either
+set the repository variable `DISCORD_APP_ID` to its Application ID so CI builds it in, or put it in
+`discord_app_id` in `r6route.json`. If neither is set, the presence is turned off.
 
 Bandwidth: R6 uses roughly 100-300 kbit/s, so even ×4 redundancy is under about 1.2 Mbit/s.
 

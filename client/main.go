@@ -90,13 +90,14 @@ func usage() {
    --process A,B       game executables to capture
    --forward L=R       portable mode: tunnel local UDP port L to target R
                        e.g. 127.0.0.1:9000=203.0.113.7:27015
-   --plain             log lines instead of the dashboard`)
+   --plain             log lines instead of the dashboard
+   --no-discord        don't show Discord Rich Presence`)
 }
 
 type connectFlags struct {
 	config, server, key, bind, process, forward string
 	paths, dup                                  int
-	plain                                       bool
+	plain, noDiscord                            bool
 }
 
 func cmdConnect(args []string) error {
@@ -111,6 +112,7 @@ func cmdConnect(args []string) error {
 	fs.IntVar(&f.paths, "paths", 0, "")
 	fs.IntVar(&f.dup, "dup", 0, "")
 	fs.BoolVar(&f.plain, "plain", false, "")
+	fs.BoolVar(&f.noDiscord, "no-discord", false, "")
 	fs.Usage = usage
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -224,6 +226,11 @@ func cmdConnect(args []string) error {
 			cancel()
 		}
 	}()
+
+	if appID := firstNonEmpty(cfg.DiscordAppID, discordAppID); cfg.DiscordPresence && !f.noDiscord && appID != "" {
+		wg.Add(1)
+		go func() { defer wg.Done(); runPresence(ctx, appID, eng) }()
+	}
 
 	if f.plain {
 		fmt.Println(stTitle.Render(" r6route ") + stDim.Render(version) + stText.Render(" boosting via "+srv.Addr))

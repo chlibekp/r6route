@@ -28,6 +28,11 @@ type Config struct {
 	PingIntervalMs  int  `json:"ping_interval_ms"`
 	HighPriority    bool `json:"high_priority"`
 	TimerResolution bool `json:"timer_resolution"`
+
+	// Show r6route's status as Discord Rich Presence.
+	DiscordPresence bool `json:"discord_presence"`
+	// Discord application id for the presence (blank = the one built in).
+	DiscordAppID string `json:"discord_app_id,omitempty"`
 }
 
 var DefaultProcesses = []string{
@@ -42,6 +47,7 @@ func Default() Config {
 		PingIntervalMs:  50,
 		HighPriority:    true,
 		TimerResolution: true,
+		DiscordPresence: true,
 	}
 }
 

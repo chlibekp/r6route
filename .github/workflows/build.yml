@@ -59,7 +59,7 @@ jobs:
         run: |
           mkdir -p ../dist/r6route
           go build -tags windivert_embed -trimpath \
-            -ldflags "-s -w -X main.version=${{ steps.ver.outputs.version }}" \
+            -ldflags "-s -w -X main.version=${{ steps.ver.outputs.version }} -X main.discordAppID=${{ vars.DISCORD_APP_ID }}" \
             -o ../dist/r6route/r6route.exe .
 
       - name: Package

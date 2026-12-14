@@ -10,5 +10,6 @@
   "processes": ["RainbowSix.exe", "RainbowSix_Vulkan.exe", "RainbowSix_DX11.exe", "RainbowSix_BE.exe"],
   "ping_interval_ms": 50,
   "high_priority": true,
-  "timer_resolution": true
+  "timer_resolution": true,
+  "discord_presence": true
 }
